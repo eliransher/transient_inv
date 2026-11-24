@@ -557,6 +557,7 @@ def _load_input_partitions(csv_path: Path, max_num_files: int) -> list[InputPart
     if max_num_files < 0:
         raise ValueError("max_num_files must be non-negative.")
     partitions: list[InputPartition] = []
+    seen_test_sets: set[int] = set()
     with csv_path.open("r", newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         required = {"Test Set", "D", "L", "rho", "S", "s", "num_files"}
@@ -564,12 +565,23 @@ def _load_input_partitions(csv_path: Path, max_num_files: int) -> list[InputPart
         if missing:
             raise ValueError(f"Partition CSV is missing required columns: {sorted(missing)}")
         for row in reader:
+            test_set_label = str(row["Test Set"]).strip()
+            if not test_set_label.isdigit():
+                continue
+            test_set = int(test_set_label)
+            if not 1 <= test_set <= 32:
+                continue
+            if test_set in seen_test_sets:
+                raise ValueError(f"Duplicate partition Test Set {test_set}.")
+            seen_test_sets.add(test_set)
             num_files = int(row["num_files"])
+            if num_files < 0:
+                raise ValueError(f"Partition Test Set {test_set} has a negative num_files count.")
             S_label = str(row["S"]).strip()
             if num_files < max_num_files and _S_range_from_partition(S_label) is not None:
                 partitions.append(
                     InputPartition(
-                        test_set=int(row["Test Set"]),
+                        test_set=test_set,
                         D=str(row["D"]).strip(),
                         L=str(row["L"]).strip(),
                         rho=str(row["rho"]).strip(),
@@ -579,8 +591,15 @@ def _load_input_partitions(csv_path: Path, max_num_files: int) -> list[InputPart
                     )
                 )
     if not partitions:
-        raise ValueError(f"No partition rows have num_files < {max_num_files}.")
+        raise ValueError(f"No partitions among Test Sets 1..32 have num_files < {max_num_files}.")
     return partitions
+
+
+def _partition_sampling_probabilities(counts: np.ndarray, target_count: int) -> np.ndarray:
+    """Weight each group by its remaining deficit; full groups have zero weight."""
+    deficits = np.maximum(float(target_count) - np.asarray(counts, dtype=float), 0.0)
+    total = float(deficits.sum())
+    return deficits / total if total > 0.0 else np.zeros_like(deficits)
 
 
 def _range_from_threshold_label(
@@ -608,7 +627,7 @@ def _S_range_from_partition(label: str) -> Optional[Tuple[int, int]]:
         raise ValueError(f"Unsupported S partition label: {label!r}")
 
     low = max(low, SIM_S_MIN)
-    high = min(high, SIM_S_MAX)
+    high = min(high, 30)
     if low > high:
         return None
     return low, high
@@ -617,7 +636,7 @@ def _S_range_from_partition(label: str) -> Optional[Tuple[int, int]]:
 def _sample_policy_from_partition(partition: InputPartition, rng: np.random.Generator) -> Tuple[int, int]:
     S_range = _S_range_from_partition(partition.S)
     if S_range is None:
-        raise ValueError(f"Partition test set {partition.test_set} has no S overlap with [{SIM_S_MIN}, {SIM_S_MAX}].")
+        raise ValueError(f"Partition test set {partition.test_set} has no S overlap with [{SIM_S_MIN}, 30].")
     S_low, S_high = S_range
     candidates: list[tuple[int, int]] = []
     for S in range(S_low, S_high + 1):
@@ -2094,15 +2113,23 @@ def _run_partition_sampled_simulations(args, inv_dir: Path, order_dir: Path, los
     rng = np.random.default_rng(args.seed)
     meta_rng = np.random.default_rng(None if args.seed is None else args.seed + 9173)
     saved_triplets: list[tuple[Path, Path, Path]] = []
+    counts = np.array([partition.num_files for partition in partitions], dtype=np.int64)
 
     print(
         "partition-sampling mode: "
-        f"{len(partitions)} eligible rows with num_files < {args.partition_count_threshold}; "
-        f"running {args.partition_simulations} dynamic-demand simulations"
+        f"{len(partitions)} eligible groups from Test Sets 1..32 with num_files < {args.partition_count_threshold}; "
+        f"running up to {args.partition_simulations} dynamic-demand simulations; "
+        "selection weights = threshold - (CSV count + models saved by this process)"
     )
 
     for idx in range(int(args.partition_simulations)):
-        partition = partitions[int(rng.integers(0, len(partitions)))]
+        probabilities = _partition_sampling_probabilities(counts, int(args.partition_count_threshold))
+        if not np.any(probabilities):
+            print("All eligible groups have reached the target count in this process; stopping.")
+            break
+        partition_idx = int(rng.choice(len(partitions), p=probabilities))
+        partition = partitions[partition_idx]
+        current_count = int(counts[partition_idx])
         control_ranges = _control_ranges_from_partition(partition, max_tries=int(args.control_max_tries))
         s, S = _sample_policy_from_partition(partition, rng)
         rep_seed = None if args.seed is None else int(rng.integers(0, 2**31 - 1))
@@ -2135,6 +2162,7 @@ def _run_partition_sampled_simulations(args, inv_dir: Path, order_dir: Path, los
         print(
             f"[partition run {idx + 1}/{args.partition_simulations}] selected before simulation -> "
             f"test_set={partition.test_set}, source_count={partition.num_files}, "
+            f"current_count={current_count}, selection_probability={probabilities[partition_idx]:.6g}, "
             f"D={partition.D}, L={partition.L}, rho={partition.rho}, S_part={partition.S}, s_part={partition.s}, "
             f"avg_inter_scv={avg_inter_scv:.6g}, lead_scv={lead_scv:.6g}, "
             f"mean_ratio={mean_ratio:.6g}, S={S}, s={s}",
@@ -2186,10 +2214,12 @@ def _run_partition_sampled_simulations(args, inv_dir: Path, order_dir: Path, los
             loss_dir=loss_dir,
         )
         saved_triplets.append((inv_path, order_path, loss_path))
+        counts[partition_idx] += 1
 
         print(
             f"[partition run {idx + 1}/{args.partition_simulations}] "
             f"test_set={partition.test_set}, source_count={partition.num_files}, "
+            f"updated_count={counts[partition_idx]}, "
             f"D={partition.D}, L={partition.L}, rho={partition.rho}, S_part={partition.S}, s_part={partition.s}, "
             f"s={s}, S={S}, rates={number_demand_rates}, "
             f"avg_inter_scv={avg_inter_scv:.6g}, lead_scv={scv_leadtime:.6g}, mean_ratio={mean_ratio:.6g}"
@@ -2252,13 +2282,13 @@ def _parse_args():
         "--partition-counts-csv",
         type=str,
         default=None,
-        help="CSV with Test Set,D,L,rho,S,s,num_files columns. Enables underrepresented partition sampling.",
+        help="CSV with Test Set,D,L,rho,S,s,num_files columns. Samples Test Sets 1..32, favoring larger count deficits.",
     )
     parser.add_argument(
         "--partition-count-threshold",
         type=int,
-        default=100,
-        help="Only CSV rows with num_files below this value are sampled.",
+        default=20000,
+        help="Target group size. Only groups below it are sampled, with weights equal to their remaining deficit.",
     )
     parser.add_argument(
         "--partition-simulations",
